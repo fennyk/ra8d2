@@ -1,0 +1,103 @@
+// ACTIVE reset hook, R7KA8D2KF core0 secure debug, MX25LM25645G.
+// Use only for OSPI0 CS1. The callback itself is not bank-specific.
+// Require idle flash (no program/erase), other masters stopped, external
+// pull-ups on CS1# and RESET#, and exclusive control of P106 RESET#.
+// A zero return allows the requested J-Flash operation to proceed.
+
+int _CheckPins(U32 expected) {
+  int status;
+  status = 0;
+  if (JLINK_MEM_ReadU32(0x40400850) != 0x00000002) {
+    JLINK_SYS_Report("RA8D2: P104 CS1# not high or configuration changed");
+    status = -1;
+  }
+  if (JLINK_MEM_ReadU32(0x40400858) != expected) {
+    JLINK_SYS_Report("RA8D2: P106 RESET# level or configuration mismatch");
+    status = -1;
+  }
+  return status;
+}
+
+int _SetProtection(U32 value) {
+  if (JLINK_MEM_WriteU8(0x40400D14, value) < 0) {
+    JLINK_SYS_Report("RA8D2: PWPRS write failed");
+    return -1;
+  }
+  if (JLINK_MEM_ReadU8(0x40400D14) != value) {
+    JLINK_SYS_Report("RA8D2: PWPRS readback mismatch");
+    return -1;
+  }
+  return 0;
+}
+
+int _SetPin(U32 value, U32 expected) {
+  if (JLINK_MEM_WriteU32(0x40400858, value) < 0) {
+    JLINK_SYS_Report("RA8D2: P106 write failed");
+    return -1;
+  }
+  if (JLINK_SYS_Sleep(2) < 0) {
+    JLINK_SYS_Report("RA8D2: delay failed");
+    return -1;
+  }
+  return _CheckPins(expected);
+}
+
+int HandleBeforeFlashProg(void) {
+  int status;
+  JLINK_SYS_Report("RA8D2: ACTIVE PWPRS reset preflight");
+  if (JLINK_TARGET_IsHalted() != 1) {
+    JLINK_SYS_Report("RA8D2: CPU not confirmed halted");
+    return -1;
+  }
+  if (JLINK_MEM_ReadU8(0x40400D14) != 0x80) {
+    JLINK_SYS_Report("RA8D2: expected PWPRS=0x80; abort before writes");
+    return -1;
+  }
+  if (_CheckPins(0x02) != 0) {
+    return -1;
+  }
+
+  // Clear B0WI before changing PFSWE. Never exit early after a write.
+  status = _SetProtection(0x00);
+  if (status == 0) {
+    status = _SetProtection(0x40);
+  }
+  if (status == 0) {
+    // NCODR + PDR + PODR: release open drain first. PIDR is read-only.
+    JLINK_SYS_Report("RA8D2: checking open-drain release");
+    status = _SetPin(0x45, 0x47);
+    if (status == 0) {
+      JLINK_SYS_Report("RA8D2: asserting RESET# low");
+      status = _SetPin(0x44, 0x44);
+    }
+    // Attempt release and input restoration even if assertion failed.
+    if (_SetPin(0x45, 0x47) != 0) {
+      JLINK_SYS_Report("RA8D2: RESET# release not confirmed");
+      status = -1;
+    }
+    if (_SetPin(0x00, 0x02) != 0) {
+      JLINK_SYS_Report("RA8D2: P106 input restoration not confirmed");
+      status = -1;
+    }
+  }
+  if (_SetProtection(0x00) != 0) {
+    status = -1;
+  }
+  if (_SetProtection(0x80) != 0) {
+    JLINK_SYS_Report("RA8D2: PWPRS lock restoration not confirmed");
+    status = -1;
+  }
+  if (_CheckPins(0x02) != 0) {
+    status = -1;
+  }
+  if (JLINK_TARGET_IsHalted() != 1) {
+    JLINK_SYS_Report("RA8D2: CPU no longer confirmed halted");
+    status = -1;
+  }
+  if (status != 0) {
+    JLINK_SYS_Report("RA8D2: abort; inspect P106 and PWPRS before retry");
+    return -1;
+  }
+  JLINK_SYS_Report("RA8D2: reset complete; P106 and PWPRS restored; continuing");
+  return 0;
+}
